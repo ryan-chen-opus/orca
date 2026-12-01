@@ -6,8 +6,12 @@ import { ORCHESTRATION_REPLAY_ONLY_CONTRACT_VERSION } from '../../../shared/orch
 import { AGENT_JOURNAL_THREAD_SCOPE } from '../../../shared/agent-session/journal/agent-session-journal-types'
 import type { AgentJournalTurnLifecycleState } from '../../../shared/agent-session/journal/agent-session-journal-types'
 import type { AgentJournalTurnOutcome } from '../../../shared/agent-status/lifecycle/agent-turn-outcome'
-import { agentJournalSubmissionKey } from '../../../shared/agent-session/journal/agent-session-journal-item-key'
+import {
+  agentJournalItemKey,
+  agentJournalSubmissionKey
+} from '../../../shared/agent-session/journal/agent-session-journal-item-key'
 import { testOrcaSessionId } from '../../../shared/agent-session/identity/orca-session-address-test-fixture'
+import { computeAgentSessionPayloadFingerprint } from '../../../shared/agent-session/lifecycle/operations/agent-session-mutation-envelope'
 import { structuredAgentSessionMessageSendMutation } from '../../../shared/agent-session/requests/structured-agent-session-send-mutation'
 import type {
   AgentSendReceipt,
@@ -55,9 +59,9 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function start() {
+async function start(rigOptions: Parameters<typeof createQueuedMessageTestRig>[0] = {}) {
   directory = mkdtempSync(join(tmpdir(), 'orca-agent-send-'))
-  const current = await createQueuedMessageTestRig({ sessionId: CHAT })
+  const current = await createQueuedMessageTestRig({ sessionId: CHAT, ...rigOptions })
   rig = current
   setStructuredAgentSessionHost(current.host)
   const state = h.setup(false, null, join(directory, 'orchestration.sqlite'))
@@ -452,6 +456,78 @@ it('a lost reply after admission replays once after a restart, never sending twi
     mutation: { requestId: REQUEST_A, replayed: true }
   })
   expect(await inputsFor(current, chat.operationId)).toBe(1)
+})
+
+it('refuses a checkpointed retry after the chat is rewound and delivers nothing', async () => {
+  const app = await start({ rewind: async () => ({ ok: true }) })
+  const { send, agentWait, restart, db, rig: current } = app
+  const first = await current.workingSend()
+  await current.settleAccepted(first, 'turn-1')
+  await writeTurn(current, first, 'turn-1', 'completed', 'success')
+  const dropIdentity = {
+    provider: 'codex',
+    threadId: HOST_TEST_THREAD,
+    turnId: 'turn-2',
+    ordinal: 0
+  } as const
+  current.providerEvents().appendLifecycleBatch!(
+    'turn-2:drop-msg',
+    [
+      {
+        kind: 'item',
+        identity: dropIdentity,
+        body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'drop' }] },
+        turnScope: AGENT_JOURNAL_THREAD_SCOPE
+      }
+    ],
+    { lifecycle: true }
+  )
+  await current.host.flushStreamedEvents(CHAT)
+
+  // Exit after saving the send checkpoint and before the chat admits the message.
+  vi.spyOn(current.host, 'send').mockImplementationOnce(async () => {
+    throw new Error('process exited before admission')
+  })
+  expect((await send(REQUEST_A, 'before rewind')).ok).toBe(false)
+  const row = db.getMutationReceipt(db.getOrCreateLocalMutationCallerFingerprint(), REQUEST_A)
+  expect(row?.state).toBe('pending')
+  const { chat }: AgentSendReceipt = JSON.parse(row?.receipt ?? 'null')
+  expect(await inputsFor(current, chat.operationId)).toBe(0)
+
+  const beforeRewind = await readTestHostJournal(current.host, CHAT)
+  const rewindTarget = agentJournalItemKey(dropIdentity)
+  const rewindResult = await current.host.rewind(QUEUED_RIG_CALLER, {
+    itemId: rewindTarget,
+    expectedEpoch: beforeRewind.cursor.epoch,
+    envelope: {
+      sessionId: CHAT,
+      clientOperationId: hostTestOperationId(),
+      expectedRuntimeFence: current.host.deps.store.requireWritableRecord(CHAT).lease.runtimeFence,
+      payloadFingerprint: computeAgentSessionPayloadFingerprint({
+        method: 'agentSession.rewind',
+        sessionId: CHAT,
+        fields: { itemId: rewindTarget, expectedEpoch: beforeRewind.cursor.epoch }
+      })
+    }
+  })
+  if (!rewindResult.ok) {
+    throw new Error(`rewind refused: ${JSON.stringify(rewindResult.refusal)}`)
+  }
+  await restart()
+  expect((await readTestHostJournal(current.host, CHAT)).cursor.epoch).not.toBe(chat.epoch)
+
+  const sendSpy = vi.spyOn(current.host, 'send')
+  const replayed = await send(REQUEST_A, 'before rewind', { replayOnly: true })
+  expect(resultOf(replayed)).toMatchObject({
+    status: 'refused',
+    code: 'agent_send_fenced'
+  })
+  expect(sendSpy).not.toHaveBeenCalled()
+  expect(await inputsFor(current, chat.operationId)).toBe(0)
+  expect(await agentWait(REQUEST_A)).toMatchObject({
+    status: 'refused',
+    reason: 'agent_send_fenced'
+  })
 })
 
 it('a retry replays its receipt, refuses changed input, and sends nothing without a receipt', async () => {
